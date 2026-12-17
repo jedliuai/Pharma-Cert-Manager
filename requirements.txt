@@ -1,0 +1,5 @@
+PyMuPDF==1.26.7
+numpy==2.4.2
+rapidocr-onnxruntime==1.2.3
+pywin32==311
+tzdata==2025.3

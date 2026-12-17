@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>药企证书管家 · Pharma-Cert-Manager</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/interface.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar" aria-label="主导航">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i></span><div><strong>药企证书管家</strong><small id="organization" hidden></small></div></div>
+    <nav>
+      <button type="button" data-view="cpp" aria-current="page"><span class="nav-icon" aria-hidden="true">▤</span>CPP 证书<span class="nav-count" id="nav-cpp"></span></button>
+      <button type="button" data-view="other"><span class="nav-icon" aria-hidden="true">▱</span>其他资质<span class="nav-count" id="nav-other"></span></button>
+      <button type="button" data-view="supplier"><span class="nav-icon" aria-hidden="true">▧</span>供应商 EU GMP<span class="nav-count" id="nav-supplier"></span></button>
+      <button type="button" data-view="review"><span class="nav-icon" aria-hidden="true">◫</span>待复核<span class="nav-count" id="nav-review"></span></button>
+      <button type="button" data-view="expired"><span class="nav-icon" aria-hidden="true">◷</span>过期档案<span class="nav-count" id="nav-expired"></span></button>
+    </nav>
+    <div class="sidebar-footer"><span class="status-dot"></span><div>本地证书库<small id="intake-mode">投递 OFD 或 PDF 后自动入库</small></div></div>
+  </aside>
+  <main>
+    <header class="topbar">
+      <div class="breadcrumb"><span>证书库</span><span aria-hidden="true">/</span><strong id="breadcrumb">CPP 证书</strong></div>
+      <button class="scan-button" id="scan" type="button"><span aria-hidden="true">⟳</span> 扫描新文件</button>
+    </header>
+    <div class="content">
+      <section class="hero" aria-labelledby="page-title">
+        <h1 id="page-title">CPP 证书</h1>
+        <p id="subtitle">按国家或产品名称查找药品出口销售证明</p>
+        <form id="search-form" role="search">
+          <div class="search-box"><span class="search-icon" aria-hidden="true"></span><input id="query" type="search" aria-label="搜索证书" placeholder="搜索国家、品名、规格或证书号" autocomplete="off" maxlength="250"><button id="clear" type="button" hidden aria-label="清空搜索">×</button></div>
+        </form>
+      </section>
+      <section class="catalog" aria-labelledby="catalog-title">
+        <div class="catalog-heading">
+          <div><h2 id="catalog-title">证书列表</h2><span id="result-count" class="result-count" aria-live="polite"></span></div>
+          <div class="filters">
+            <select id="kind" aria-label="证书类型" hidden><option value="">全部类型</option><option>GMP</option><option>GLP</option><option>欧盟原料药证明</option><option>营业执照</option><option>生产许可证</option><option>ISO</option><option>其他资质</option></select>
+            <div class="segments" id="versions" aria-label="证书版本">
+              <button type="button" aria-pressed="true" data-version="">全部版本</button><button type="button" aria-pressed="false" data-version="原件">原件</button><button type="button" aria-pressed="false" data-version="海牙认证">海牙认证</button><button type="button" aria-pressed="false" data-version="公证件">公证件</button>
+            </div>
+          </div>
+        </div>
+        <div id="jobs" class="jobs" hidden></div>
+        <div class="table-frame" id="table-frame" hidden>
+          <table>
+            <thead><tr><th scope="col" id="document-column">证书 / 产品</th><th scope="col" id="country-column">国家 / 地区</th><th scope="col" id="workshop-column" hidden>车间 / 生产范围</th><th scope="col">版本</th><th scope="col" id="expiry-column">有效期至</th><th scope="col">操作</th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <footer class="table-footer"><span id="page-range"></span><div class="pagination" id="pagination" hidden><button type="button" id="prev" aria-label="上一页">‹</button><span id="page-number"></span><button type="button" id="next" aria-label="下一页">›</button></div></footer>
+        </div>
+        <div id="empty" class="empty" role="status"><span class="search-icon" aria-hidden="true"></span><strong>正在加载证书</strong><p></p></div>
+      </section>
+    </div>
+  </main>
+  <dialog id="detail" aria-labelledby="detail-title">
+    <form id="detail-form">
+      <div class="dialog-header"><div><h2 id="detail-title">证书信息</h2><p id="detail-source"></p></div><button class="close" id="close-detail" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-content">
+        <p class="notice" id="review-note" hidden></p>
+        <div class="form-fields">
+          <label class="wide">证书或产品名称<input name="title" required></label>
+          <label>证书类型<select name="kind"><option>CPP</option><option>GMP</option><option>供应商 EU GMP</option><option>GLP</option><option>欧盟原料药证明</option><option>营业执照</option><option>生产许可证</option><option>ISO</option><option>其他资质</option></select></label>
+          <label>证书版本<select name="version"><option>原件</option><option>海牙认证</option><option>公证件</option></select></label>
+          <label class="wide">国家 / 地区<textarea name="countries" rows="2" placeholder="多个国家用逗号分隔"></textarea></label>
+          <div class="supplier-fields wide" id="supplier-fields" hidden>
+            <label class="wide">供应商或证书所列生产商<input name="manufacturer"></label>
+            <label class="wide">生产场地<textarea name="site" rows="2"></textarea></label>
+            <label class="wide">签发机构<input name="issuer"></label>
+            <label>检查日期<input name="inspection_date" type="date"></label>
+            <label>签署或签发日期<input name="issued_date" type="date"></label>
+            <label>检查参考日<input name="reference_date" type="date"></label>
+          </div>
+          <label class="wide" id="workshop-field" hidden>车间 / 生产范围<textarea name="workshops" rows="5" placeholder="按原文记录车间、生产线、生产活动或检查范围"></textarea></label>
+          <label>证书编号<input name="number"></label>
+          <label>有效期至<input name="expiry" type="date"></label>
+          <label class="check wide"><input name="no_expiry" type="checkbox"> 已核对文件无固定有效期</label>
+          <label class="check wide"><input name="date_pending" type="checkbox"> 先建立索引，稍后补充到期日期</label>
+        </div>
+        <section id="split-form" class="split-form" hidden>
+          <strong>拆分这份扫描件</strong>
+          <label>输入每份新证书的起始页，按来源文件页码填写<input id="breaks" placeholder="例如：8，12，16"></label>
+          <button id="split" type="button" class="secondary">按页码拆分</button>
+        </section>
+      </div>
+      <footer class="dialog-footer"><a id="detail-pdf" class="secondary" target="_blank" rel="noopener">查看 PDF ↗</a><button type="submit" class="primary">保存证书信息</button></footer>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
