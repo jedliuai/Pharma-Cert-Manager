@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import shutil
@@ -6,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 from settings import filing_notice
-from recognition import importing_country_block
+from recognition import cpp_form_strength, importing_country_block
 
 
 GROUP_FIELDS = {
@@ -36,10 +37,10 @@ PROMPT = """逐页核对证书包的组成与索引。输入只是本地程序�
 看到两套「贸促会证明→不同编号的 CPP 正文→海牙附页」要输出两条。附件、续页和同证书的中英文不另拆。只有一个可确认的证书时输出一条。边界无法可靠确定时返回空 documents。
 种类可用 CPP、GMP、供应商 EU GMP、GLP、欧盟原料药证明、营业执照、生产许可证、ISO、其他资质。版本用原件、海牙认证、公证件。
 优先用中文产品名，参考相同页的英文品名纠正明显 OCR 错字，保留正文出现的规格。证书号和有效期须在证据中有出处，不知道的字段留空。日期格式 YYYY-MM-DD，签发日、表单日期和检查日都不是到期日。
-CPP 的 countries 按正文进口国栏列出全部可确认的中文国家名，参考中英文和局部 OCR。封面用途、签发国和海牙签署地点不能替代进口国。其他种类或证据不足返回空数组。品名可能排在标签上一行。规格采用总规格，勿将成分含量拼入品名。
+CPP 的 countries 按正文进口国栏列出全部可确认的中文国家名，参考中英文和局部 OCR。封面用途、签发国和海牙签署地点不能替代进口国。其他种类或证据不足返回空数组。品名可能排在标签上一行或下一页的 FPP 栏。规格采用总规格，保留原文小数位和单位，勿将成分含量拼入品名。
 """
 EVIDENCE_LABEL = re.compile(
-    r"产品名称与剂型|Name\s*and\s*Dosage|证明的有效期|有效期至|valid\s*until|"
+    r"产品名称与剂型|Name\s*and\s*Dosage|FPP[）)]的剂型|证明的?有效期|有效期至|valid\s*until|"
     r"鲁\s*20\d{6}\s*号|药品出口销售证明|GMP.Zertifikat|Certificate of GMP Compliance|"
     r"APOST[I1L]LL?[EÉ]|海牙公约|附加证明书编号",
     re.I,
@@ -85,6 +86,8 @@ def evidence(pages, structure_only=False):
         excerpt = [lines[pos][:200] for pos in sorted(indices)
                    if not re.search(r"https?://|\bwww\.|@|\b(?:fax|e-mail|telephone|tel)\s*[:：]", lines[pos], re.I)]
         strength = []
+        if total := cpp_form_strength(page):
+            strength.append(total[1])
         for pos, line in enumerate(lines):
             if "活性成分与规格" in line:
                 strength.extend(re.findall(r"(?<![\w.])\d+(?:\.\d+)?\s*(?:mg|ml|g|IU)\b",
@@ -96,7 +99,7 @@ def evidence(pages, structure_only=False):
     return result
 
 
-def proposed_documents(pages, directory, structure_only=False):
+def proposed_documents(pages, directory, structure_only=False, source_name=""):
     env = os.environ.copy()
     for key in ("OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_THREAD_ID"):
         env.pop(key, None)
@@ -115,6 +118,7 @@ def proposed_documents(pages, directory, structure_only=False):
             "-c", 'model_reasoning_effort="low"', "--output-schema", str(schema),
             "--output-last-message", str(output), "-"]
     request = PROMPT + "\n页级证据（JSON）\n" + json.dumps(evidence(pages, structure_only), ensure_ascii=False)
+    logging.info("调用 Codex CLI exec %s，共 %d 页", source_name, len(pages))
     proc = subprocess.run(args, input=request, **options)
     if proc.returncode or not output.is_file():
         raise RuntimeError("Codex CLI 未返回结构化结果")

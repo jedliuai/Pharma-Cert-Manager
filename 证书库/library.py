@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import zipfile
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -23,6 +24,7 @@ from recognition import (KINDS, VERSIONS, apply_ai_cpp, gmp_workshops, native_ce
                          normalized, ofd_pages, page_ranges, pdf_text_pages, recognize, text_pages,
                          validated_ai_ranges)
 from shield import GreenShield
+from settings import SETTINGS
 from supplier_eu_gmp import SUPPLIER_FIELDS, SUPPLIER_KIND
 
 
@@ -183,36 +185,68 @@ class Library:
         stat = path.stat()
         return f"{stat.st_size}:{stat.st_mtime_ns}"
 
-    def unlock_if_needed(self, path, stamp, prior):
+    @staticmethod
+    def can_open(path):
         with path.open("rb") as source:
             start = source.read(1024)
-        valid = start.startswith(b"PK") if path.suffix.lower() == ".ofd" else b"%PDF-" in start
-        if valid:
-            return True
-        paths = [str(path)]
-        with GreenShield() as shield:
-            status = shield.call("green_shield_status")
-            if not status.get("ok"):
-                raise RuntimeError("绿盾服务不可用")
-            pending = prior and prior["stamp"] == stamp and prior["state"] == "pending"
-            check = shield.call("check_decryption_status", paths=paths)
-            if check["status"] != "encrypted":
-                raise ValueError("无法解析文件头。绿盾检测状态 " + check["status"])
-            if pending:
-                result = shield.call("wait_for_decryption", paths=paths, timeout_seconds=1)
-            else:
-                result = shield.call("request_decryption", paths=paths,
-                                     reason="将指定文件夹内的公司资质证书解密后识别并建立本地索引",
-                                     timeout_seconds=10)
-            if result["status"] in {"pending", "encrypted"}:
-                self.record(path.name, stamp, "pending", "等待绿盾解密审批")
+        if path.suffix.lower() == ".ofd":
+            if not start.startswith(b"PK"):
                 return False
-            if result["status"] not in {"decrypted", "already_decrypted"}:
-                raise RuntimeError("绿盾解密状态 " + result["status"])
-        return True
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    return bool(archive.read("OFD.xml"))
+            except (zipfile.BadZipFile, KeyError, RuntimeError):
+                return False
+        if b"%PDF-" not in start:
+            return False
+        try:
+            with fitz.open(path) as pdf:
+                return pdf.is_pdf and not pdf.needs_pass and len(pdf) > 0
+        except (fitz.FileDataError, RuntimeError, ValueError):
+            return False
+
+    def request_unreadable(self, deliveries):
+        direct = SETTINGS.get("apply_for_unreadable_files") is True
+        # Keep normal detection for installations without the direct-application setting.
+        batch_size = 100 if direct else 1
+        for offset in range(0, len(deliveries), batch_size):
+            batch = []
+            for path, stamp in deliveries[offset:offset + batch_size]:
+                try:
+                    if (path.parent == self.root and not path.is_symlink() and self.stamp(path) == stamp
+                            and not self.can_open(path)):
+                        batch.append((path, stamp))
+                except OSError as error:
+                    self.record(path.name, stamp, "error", str(error)[:800])
+            if not batch:
+                continue
+            paths = [str(path) for path, _ in batch]
+            try:
+                with GreenShield() as shield:
+                    if not direct:
+                        if not shield.call("green_shield_status").get("ok"):
+                            raise RuntimeError("绿盾服务不可用")
+                        check = shield.call("check_decryption_status", paths=paths)
+                        if check["status"] != "encrypted":
+                            raise ValueError("绿盾未确认加密，文件仍无法读取。尚未进入证书核对。")
+                    result = shield.call("request_decryption", paths=paths, force=direct,
+                                         reason="解密投递到证书库的文件，以便本机识别并核对证书",
+                                         timeout_seconds=10)
+                if result["status"] not in {"decrypted", "already_decrypted", "pending", "encrypted",
+                                            "submitted", "submitted_unverified"}:
+                    raise RuntimeError("绿盾解密状态 " + result["status"])
+                logging.info("绿盾解密申请 %s，返回状态 %s", [p.name for p, _ in batch], result["status"])
+            except Exception as error:
+                logging.exception("绿盾申请未完成 %s", [p.name for p, _ in batch])
+                for path, stamp in batch:
+                    self.record(path.name, stamp, "error", "绿盾申请未完成，稍后重试。" + str(error)[:500])
+                continue
+            for path, stamp in batch:
+                self.record(path.name, stamp, "pending", "已申请绿盾解密，文件可读后自动核对。扫描新文件可重新申请。")
 
     def scan(self, force=False):
         self.maintain()
+        ready, unreadable = [], []
         for path in self.inbox():
             try:
                 stat = path.stat()
@@ -221,19 +255,26 @@ class Library:
             stamp = f"{stat.st_size}:{stat.st_mtime_ns}"
             old = self.seen.get(path.name)
             self.seen[path.name] = stamp
-            if old != stamp and time.time() - stat.st_mtime < 8:
+            if time.time() - stat.st_mtime < 8 or (old is not None and old != stamp):
                 continue
             with self.connect() as db:
                 prior = db.execute("SELECT * FROM inbox WHERE name=?", (path.name,)).fetchone()
-            if prior and prior["stamp"] == stamp and not force:
-                delay = {"pending": 35, "processing": 0, "error": 180, "duplicate": 0}[prior["state"]]
-                if time.time() - prior["checked"] < delay:
-                    continue
+            same = prior and prior["stamp"] == stamp
+            if same and prior["state"] == "error" and not force and time.time() - prior["checked"] < 180:
+                continue
             try:
-                if not self.unlock_if_needed(path, stamp, prior):
+                if self.can_open(path):
+                    ready.append((path, stamp))
+                elif force or not same or prior["state"] != "pending":
+                    unreadable.append((path, stamp))
+            except OSError as error:
+                self.record(path.name, stamp, "error", str(error)[:800])
+        self.request_unreadable(unreadable)
+        for path, stamp in ready:
+            try:
+                if path.is_symlink() or self.stamp(path) != stamp:
                     continue
-                stamp = self.stamp(path)
-                self.record(path.name, stamp, "processing", "正在识别和入库")
+                self.record(path.name, stamp, "processing", "正在本机读取和识别证书")
                 self.import_file(path, stamp)
             except Exception as error:
                 logging.exception("无法导入 %s", path.name)
@@ -283,16 +324,19 @@ class Library:
                     if native:
                         scanned = False
                     else:
-                        pages, scanned = text_pages(raw, pages)
+                        def show_progress(current, total):
+                            self.record(path.name, stamp, "processing", f"本机 OCR 正在识别第 {current} / {total} 页")
+                        pages, scanned = text_pages(raw, pages, on_ocr=show_progress)
             ranges, ambiguous = page_ranges(pages)
             proposals = {}
-            ai_failed = False
+            ai_failure = ""
             if self.ai_review and verified is None:
                 self.record(path.name, stamp, "processing", "Codex 正在核对证书和拆分页码")
                 # Keep the AI process in a separate directory without the source PDF or OFD.
                 try:
                     with tempfile.TemporaryDirectory(prefix="cpp-ai-review-") as ai_directory:
-                        groups = proposed_documents(pages, ai_directory, structure_only=raw.suffix == ".ofd")
+                        groups = proposed_documents(pages, ai_directory, structure_only=raw.suffix == ".ofd",
+                                                    source_name=path.name)
                     ai_ranges = validated_ai_ranges(groups, pages)
                     if ai_ranges and len(ranges) == 1:
                         ranges, ambiguous = ai_ranges, False
@@ -301,8 +345,10 @@ class Library:
                     proposals = {(group["first_page"], group["last_page"]): group for group in groups}
                     logging.info("Codex 核对完成 %s，建议 %d 份，采用 %d 个页段", path.name, len(groups), len(ranges))
                 except (OSError, subprocess.SubprocessError, ValueError, KeyError, RuntimeError) as error:
-                    ai_failed = True
-                    logging.warning("Codex 核对未完成 %s [%s]，使用本地识别", path.name, type(error).__name__)
+                    # Never log subprocess input or stderr, which may include evidence.
+                    ai_failure = str(error) if isinstance(error, RuntimeError) else (
+                        "调用超时" if isinstance(error, subprocess.TimeoutExpired) else type(error).__name__)
+                    logging.warning("Codex 核对未完成 %s [%s]，使用本地识别", path.name, ai_failure)
             if ambiguous or len(ranges) != 1:
                 native = None
             with fitz.open(pdf_path) as pdf:
@@ -316,8 +362,8 @@ class Library:
                     meta = native or recognize(path.stem, pages[first - 1:last], scanned, ambiguous)
                     if scanned and not ambiguous:
                         meta = apply_ai_cpp(meta, proposals.get((first, last)))
-                    if ai_failed:
-                        meta = dict(meta, note=(meta["note"] + " Codex 本轮未完成核对，已按本地识别结果处理。").strip())
+                    if ai_failure:
+                        meta = dict(meta, note=(meta["note"] + f" Codex 未完成核对（{ai_failure}），已按本地识别结果处理。").strip())
                     elif self.ai_review and meta["state"] == "review":
                         status = "Codex 已核对" if (first, last) in proposals else "Codex 未确认该页段"
                         meta = dict(meta, note=f"{status}。{meta['note']}")

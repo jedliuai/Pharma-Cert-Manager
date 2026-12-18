@@ -26,7 +26,7 @@ TYPES = {
     "生产许可证": re.compile(r"生\s*产\s*许\s*可\s*证|manufactur(?:ing|er)[ -]+licen[cs]e", re.I),
     "ISO": re.compile(r"\bISO\s*\d{4,5}\b", re.I),
 }
-EXPIRY = re.compile(r"(?:有效期\s*(?:至|到)|失效日期|截止日期|有效期限\s*至|expir(?:y|ation|es)(?:\s*date)?|valid\s*(?:until|through)|v[aá]lido\s*hasta)\s*[:：\s]*" + DATE, re.I)
+EXPIRY = re.compile(r"(?:有效期\s*(?:至|到)|证明的?有效期|失效日期|截止日期|有效期限\s*至|expir(?:y|ation|es)(?:\s*date)?|valid\s*(?:until|through)|v[aá]lido\s*hasta)\s*[:：\s]*" + DATE, re.I)
 SPANISH_EXPIRY = re.compile(r"validohasta(?:el)?(\d{1,2})de([a-z]+)de((?:19|20)\d{2})")
 SPANISH_MONTHS = "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split()
 ENGLISH_MONTHS = "January February March April May June July August September October November December".split()
@@ -247,7 +247,7 @@ def dense_country_lines(img, hits):
     return extra
 
 
-def text_pages(path, embedded):
+def text_pages(path, embedded, on_ocr=None):
     import numpy as np
     pages = []
     scanned = False
@@ -257,6 +257,8 @@ def text_pages(path, embedded):
                             for char in text)
             if len(normalized(text)) < 55 or corrupted > 4:
                 scanned = True
+                if on_ocr:
+                    on_ocr(page.number + 1, len(pdf))
                 scale = min(2.4, 2200 / max(page.rect.width, page.rect.height))
                 pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
                 img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
@@ -403,9 +405,20 @@ def importing_country_block(page):
     match = re.search(r"(?:进[口只]国|Importing\s*Country)(.{1,1600}?)(?:产品名称|Name\s*and\s*Dosage)",
                       page, re.I | re.S)
     if not match:
+        # On the multi-page form the product section starts on the following page.
+        match = re.search(r"进[口只]国\s*[（(]地区[）)]\s*[:：]\s*(.{1,1200}?)(?=\n\s*1\.1|\Z)",
+                          page, re.S)
+    if not match:
         return ""
     return "\n".join(line for line in match[1].splitlines()
                      if not re.search(r"https?://|www\.|@|电话|传真", line, re.I))
+
+
+def cpp_form_strength(text):
+    # A total followed by the formula in parentheses, not the individual ingredient amounts.
+    section = re.search(r"1\.2\s*处方组成(.{1,800}?)(?:1\.3|\Z)", text, re.S)
+    if section:
+        return re.search(r"[,，]\s*(\d+(?:\.\d+)?\s*(?:mg|ml|g|IU))\s*[(（]\s*C\d", section[1], re.I)
 
 
 def apply_ai_cpp(meta, proposal):
@@ -466,10 +479,12 @@ def recognize(stem, pages, scanned, ambiguous=False):
     product = re.search(r"产品名称与剂型[^\n]*\n\s*中文\s*[:：]\s*([^\n]+)", body)
     if not product and kind == "CPP":
         product = re.search(r"中文\s*[:：,，]\s*([^\n]+)\n产品名称与剂型", body)
+    if not product and kind == "CPP":
+        product = re.search(r"[（(]FPP[）)]的剂型\s*[:：]\s*([^\n,，]+)[,，]", body, re.I)
     title = re.split("[,，]注射剂", product[1])[0].strip() if product else stem
     if kind == "CPP" and product and (strength := re.search(
         r"活性成分与规格[^\n]*\n[^\n]*?[,，:：]\s*(\d+(?:\.\d+)?\s*(?:mg|ml|g|IU))(?=[（(\s]|$)", body, re.I
-    )):
+    ) or cpp_form_strength(body)):
         if strength[1] not in title:
             title += " " + strength[1]
     date_values = {value for m in EXPIRY.finditer(body) if (value := parse_date(m))}

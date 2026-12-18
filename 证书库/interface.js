@@ -76,9 +76,16 @@ async function refresh() {
     $("#nav-supplier").textContent = data.supplier_count || "";
     $("#organization").textContent = data.organization || "";
     $("#organization").hidden = !data.organization;
-    $("#intake-mode").textContent = data.ai_review ? "自动入库 · Codex 核对" : "投递 OFD 或 PDF 后自动入库";
+    const waiting = data.jobs.filter(job => ["pending", "error"].includes(job.state)).length;
+    if (waiting) $("#nav-review").textContent = data.counts.review + waiting;
+    $("#intake-mode").textContent = waiting ? `${waiting} 份投递受阻 · 查看待复核`
+      : data.ai_review ? "自动入库 · Codex 已启用" : "投递 OFD 或 PDF 后自动入库";
     renderJobs(data.jobs, data.scanning);
     renderRows();
+    if (state.view === "review" && waiting && !data.items.length) {
+      $("#result-count").textContent = `${waiting} 份投递受阻`;
+      $("#empty").hidden = true;
+    }
   } catch (error) {
     if (request !== state.request) return;
     $("#table-frame").hidden = true;
