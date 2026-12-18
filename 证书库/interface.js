@@ -249,9 +249,40 @@ function openDetail(item) {
   $("#detail-pdf").href = "/pdf/" + item.id;
   $("#review-note").hidden = !item.note;
   $("#review-note").textContent = item.note;
+  const matches = item.matches || [];
+  const list = $("#duplicate-list");
+  list.hidden = !matches.length;
+  list.replaceChildren();
+  for (const existing of matches) {
+    const link = node("a", "", "查看库内 PDF ↗");
+    link.href = "/pdf/" + existing.id;
+    link.target = "_blank";
+    link.rel = "noopener";
+    const keep = node("button", "secondary", "保留库内这份");
+    keep.type = "button";
+    keep.addEventListener("click", async () => {
+      if (!confirm("确认是同一份证书？将移除当前待复核件和不再共用的来源文件，保留库内的「" + existing.title + "」。")) return;
+      keep.disabled = true;
+      try {
+        const result = await post("duplicate/" + item.id, {keep: existing.id});
+        $("#detail").close();
+        toast(result.message);
+        refresh();
+      } catch (error) {
+        keep.disabled = false;
+        $("#review-note").hidden = false;
+        $("#review-note").textContent = error.message;
+      }
+    });
+    list.append(node("strong", "", "库内相似证书 · " + existing.title),
+      node("p", "", [existing.number, existing.version, existing.expiry || "到期日未确认", existing.countries].filter(Boolean).join(" · ")),
+      link, "　", keep, node("hr"));
+  }
+  $("#distinct-field").hidden = !matches.length;
   $("#split-form").hidden = !review || item.first_page === item.last_page;
   $("#breaks").value = "";
   const form = $("#detail-form");
+  form.elements.distinct.checked = false;
   for (const name of ["title", "kind", "version", "countries", "number", "expiry", "workshops", ...supplierFields]) {
     form.elements[name].value = item[name] || "";
   }
@@ -350,6 +381,7 @@ $("#detail-form").addEventListener("submit", async (event) => {
   const data = Object.fromEntries(new FormData(form).entries());
   data.no_expiry = form.elements.no_expiry.checked;
   data.date_pending = form.elements.date_pending.checked;
+  data.distinct = form.elements.distinct.checked;
   try {
     const result = await post("edit/" + state.selected.id, data);
     $("#detail").close();
@@ -357,6 +389,7 @@ $("#detail-form").addEventListener("submit", async (event) => {
     refresh();
   } catch (error) {
     toast(error.message, true);
+    $("#distinct-field").hidden = false;
     $("#review-note").textContent = error.message;
     $("#review-note").hidden = false;
   }

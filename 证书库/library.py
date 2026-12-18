@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import fitz
 
 from conversion import convert_ofd
+from identity import candidates, compact, uncertainty
 from codex_review import proposed_documents
 from recognition import (KINDS, VERSIONS, apply_ai_cpp, gmp_workshops, native_certificate_metadata,
                          normalized, ofd_pages, page_ranges, pdf_text_pages, recognize, text_pages,
@@ -381,8 +382,11 @@ class Library:
                                (digest, path.name, raw_name, int(scanned)))
                     for first, last, meta in specs:
                         self.add_certificate(db, digest, path.name, pdf_path, pages,
-                                             first, last, meta, workspace, created)
-                    if raw_target.exists():
+                                             first, last, meta, workspace, created, trusted=bool(verified))
+                    if not db.execute("SELECT 1 FROM certificates WHERE source=?", (digest,)).fetchone():
+                        # All page groups were already covered. Never leave a dangling source.
+                        db.execute("DELETE FROM sources WHERE digest=?", (digest,))
+                    elif raw_target.exists():
                         if fingerprint(raw_target) != digest:
                             raise ValueError("已有同名来源文件且内容不同")
                     else:
@@ -390,7 +394,6 @@ class Library:
                         shutil.copyfile(raw, staged)
                         self.publish(staged, raw_target)
                         created.append(raw_target)
-                # The verified source copy and its index have both been committed.
                 self.remove_delivery(path, stamp, digest)
 
     def remove_delivery(self, path, stamp, digest):
@@ -411,7 +414,44 @@ class Library:
             db.execute("DELETE FROM inbox WHERE name=?", (path.name,))
         return True
 
-    def add_certificate(self, db, digest, source_name, pdf, pages, first, last, meta, workspace, created):
+    def archive_verified(self, row):
+        try:
+            if not row["raw_name"]:
+                return False
+            raw = self.locate("来源", row["source"], row["raw_name"])
+            pdf = self.locate("证书", row["id"], row["filename"])
+            if not raw or not pdf or fingerprint(raw) != row["source"]:
+                return False
+            with fitz.open(pdf) as doc:
+                if not doc.is_pdf or doc.needs_pass or len(doc) != row["last_page"] - row["first_page"] + 1:
+                    return False
+                if raw.suffix.lower() == ".pdf":
+                    with fitz.open(raw) as source:
+                        if source.needs_pass or len(source) < row["last_page"]:
+                            return False
+                        if len(source) == len(doc):
+                            return fingerprint(pdf) == row["source"]
+                return True
+        except (OSError, RuntimeError, ValueError, fitz.FileDataError):
+            return False
+
+    def duplicate_reason(self, meta, matches, body, source_name, trusted=False, current_source=None):
+        if len(matches) != 1:
+            return "有多份相似记录"
+        existing = matches[0]
+        reason = uncertainty(dict(meta), existing)
+        if reason:
+            return reason
+        if not trusted and compact(meta["number"]) not in compact(body):
+            return "正文未核实主证书编号"
+        if source_name.lower().endswith(".ofd") and not existing["raw_name"].lower().endswith(".ofd"):
+            return "新文件含 OFD 原件，请核对电子签名"
+        if existing["source"] != current_source and not self.archive_verified(existing):
+            return "库内原件或 PDF 无法核验"
+        return ""
+
+    def add_certificate(self, db, digest, source_name, pdf, pages, first, last, meta, workspace, created,
+                        *, exclude="", trusted=False):
         identity = uuid4().hex
         output = filename_for(meta, source_name, first, last, len(pages))
         body = "\n\f\n".join(pages[first - 1:last])
@@ -422,6 +462,14 @@ class Library:
             meta["workshops"] = meta.get("workshops", "") if meta["kind"] != "CPP" else ""
         for field in SUPPLIER_FIELDS:
             meta.setdefault(field, "")
+        matches = candidates(db, meta, exclude)
+        if matches:
+            reason = self.duplicate_reason(meta, matches, body, source_name, trusted,
+                                           current_source=digest if not exclude else None)
+            if not reason:
+                logging.info("跳过重复证书 %s 第 %d–%d 页，保留 %s", source_name, first, last, matches[0]["id"])
+                return
+            meta.update(state="review", note=f"疑似重复，{reason}。{meta['note']}".strip())
         search = self.search_key(meta, source_name, body)
         staged = workspace / (identity + ".pdf")
         make_pdf(pdf, staged, first, last)
@@ -433,6 +481,7 @@ class Library:
         db.execute(f"INSERT INTO certificates ({columns}) VALUES ({placeholders})",
                    (identity, digest, first, last, output, body,
                     *(meta[key] for key in METADATA), search))
+        return identity
 
     @staticmethod
     def search_key(meta, source_name, body):
@@ -541,9 +590,16 @@ class Library:
                 (date_string, date_string, SUPPLIER_KIND, date_string, SUPPLIER_KIND, date_string),
             ).fetchone()
             jobs = db.execute("SELECT name,state,message FROM inbox ORDER BY checked DESC").fetchall()
+            items = [dict(row) for row in entries]
+            if view == "review":
+                for item in items:
+                    item["matches"] = [
+                        {key: row[key] for key in ("id", "number", "title", "version", "expiry", "countries")}
+                        for row in candidates(db, item, item["id"]) if row["state"] != "review"
+                    ]
         totals = dict(counts)
         supplier_count = totals.pop("supplier")
-        return dict(items=[dict(row) for row in entries], counts=totals, supplier_count=supplier_count,
+        return dict(items=items, counts=totals, supplier_count=supplier_count,
                     jobs=[dict(row) for row in jobs])
 
     def get(self, identity):
@@ -591,6 +647,11 @@ class Library:
                     and meta["kind"] != SUPPLIER_KIND):
                 meta["note"] = ""
             meta["state"] = "date_pending" if date_pending else "active"
+            changed = any(compact(row[k]) != compact(meta[k]) for k in ("kind", "version", "number"))
+            if (row["state"] == "review" or changed) and data.get("distinct") is not True:
+                with self.connect() as db:
+                    if candidates(db, meta, identity):
+                        raise ValueError("已有相似证书，请核对后选择保留库内证书，或确认这是不同证书。")
             search = self.search_key(meta, row["source_name"], row["body"])
             current = self.document_path(identity)
             with self.archive_batch() as created, self.connect() as db:
@@ -608,6 +669,35 @@ class Library:
             if name != current.name:
                 current.unlink()
             self.maintain()
+
+    def drop_review(self, db, row):
+        """Remove the review entry only. A shared scan belongs to its remaining children."""
+        files = [self.document_path(row["id"])]
+        db.execute("DELETE FROM certificates WHERE id=? AND state='review'", (row["id"],))
+        if not db.execute("SELECT 1 FROM certificates WHERE source=?", (row["source"],)).fetchone():
+            source = db.execute("SELECT raw_name FROM sources WHERE digest=?", (row["source"],)).fetchone()
+            if source["raw_name"]:
+                raw = self.locate("来源", row["source"], source["raw_name"])
+                if not raw or fingerprint(raw) != row["source"]:
+                    raise ValueError("待复核来源已变化，保留文件待核查")
+                files.append(raw)
+            db.execute("DELETE FROM sources WHERE digest=?", (row["source"],))
+        return files
+
+    def confirm_duplicate(self, identity, keep):
+        with self.lock:
+            row = self.get(identity)
+            if row["state"] != "review":
+                raise ValueError("只能对待复核证书确认重复")
+            with self.connect() as db:
+                target = next((m for m in candidates(db, row, identity)
+                               if m["id"] == keep and m["state"] != "review"), None)
+                if not target or not self.archive_verified(target):
+                    raise ValueError("库内证书已变化或文件无法核验，请重新核对")
+                files = self.drop_review(db, row)
+            for file in files:
+                file.unlink()
+            logging.info("复核确认重复 %s，保留 %s", identity, keep)
 
     def split(self, identity, breaks):
         with self.lock, tempfile.TemporaryDirectory(dir=self.data) as temp:
@@ -629,9 +719,11 @@ class Library:
                 for start, end in zip(boundaries, boundaries[1:]):
                     a, b = start - first + 1, end - first
                     meta = recognize(Path(row["source_name"]).stem, pages[a - 1:b], True)
-                    self.add_certificate(db, row["source"], row["source_name"], source_pdf,
-                                         pages, a, b, meta, Path(temp), created)
-                    db.execute("UPDATE certificates SET first_page=?,last_page=? "
-                               "WHERE rowid=last_insert_rowid()", (start, end - 1))
-                db.execute("DELETE FROM certificates WHERE id=?", (identity,))
-            source_pdf.unlink()
+                    child = self.add_certificate(db, row["source"], row["source_name"], source_pdf,
+                                                 pages, a, b, meta, Path(temp), created, exclude=identity)
+                    if child:
+                        db.execute("UPDATE certificates SET first_page=?,last_page=? WHERE id=?",
+                                   (start, end - 1, child))
+                files = self.drop_review(db, row)
+            for file in files:
+                file.unlink()

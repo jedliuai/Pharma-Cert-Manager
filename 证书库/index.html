@@ -60,6 +60,7 @@
       <div class="dialog-header"><div><h2 id="detail-title">证书信息</h2><p id="detail-source"></p></div><button class="close" id="close-detail" type="button" aria-label="关闭">×</button></div>
       <div class="dialog-content">
         <p class="notice" id="review-note" hidden></p>
+        <section class="notice" id="duplicate-list" hidden></section>
         <div class="form-fields">
           <label class="wide">证书或产品名称<input name="title" required></label>
           <label>证书类型<select name="kind"><option>CPP</option><option>GMP</option><option>供应商 EU GMP</option><option>GLP</option><option>欧盟原料药证明</option><option>营业执照</option><option>生产许可证</option><option>ISO</option><option>其他资质</option></select></label>
@@ -78,6 +79,7 @@
           <label>有效期至<input name="expiry" type="date"></label>
           <label class="check wide"><input name="no_expiry" type="checkbox"> 已核对文件无固定有效期</label>
           <label class="check wide"><input name="date_pending" type="checkbox"> 先建立索引，稍后补充到期日期</label>
+          <label class="check wide" id="distinct-field" hidden><input name="distinct" type="checkbox"> 已核对，确认为不同证书，另行入库</label>
         </div>
         <section id="split-form" class="split-form" hidden>
           <strong>拆分这份扫描件</strong>

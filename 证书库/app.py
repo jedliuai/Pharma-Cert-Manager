@@ -170,6 +170,9 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "edit":
                 lib.update(identity, data)
                 self.reply({"message": "证书信息已保存"})
+            elif action == "duplicate":
+                lib.confirm_duplicate(identity, data.get("keep"))
+                self.reply({"message": "已保留库内证书，移除重复投递"})
             elif action == "split":
                 breaks = data.get("breaks")
                 if not isinstance(breaks, list) or any(type(number) is not int for number in breaks):
