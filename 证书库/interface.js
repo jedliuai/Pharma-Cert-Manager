@@ -80,6 +80,13 @@ async function refresh() {
     if (waiting) $("#nav-review").textContent = data.counts.review + waiting;
     $("#intake-mode").textContent = waiting ? `${waiting} 份投递受阻 · 查看待复核`
       : data.ai_review ? "自动入库 · Codex 已启用" : "投递 OFD 或 PDF 后自动入库";
+    if (data.pending_reviews && data.ai_review) {
+      const retry = data.next_review * 1000 > Date.now()
+        ? "预计 " + new Date(data.next_review * 1000).toLocaleTimeString("zh-CN") + " 自动重试"
+        : "后台将自动补核";
+      $("#intake-mode").textContent = data.pending_reviews + " 份待补核 · 查看待复核";
+      data.jobs.push({name: "Codex", message: data.pending_reviews + " 份待补核，" + retry + "。无需重新投递。"});
+    }
     renderJobs(data.jobs, data.scanning);
     renderRows();
     if (state.view === "review" && waiting && !data.items.length) {

@@ -95,6 +95,8 @@ def ofd_pages(path):
 def matching_english_date(text, value):
     parts = date.fromisoformat(value)
     month = ENGLISH_MONTHS[parts.month - 1]
+    if month == "March":
+        month = "(?:March|Marth)"
     day = rf"0?{parts.day}(?:st|nd|rd|th)?"
     return bool(re.search(
         rf"(?<![A-Za-z])(?:{month}\s+{day}|{day}\s+{month})\s*[,，]?\s*{parts.year}\b", text, re.I,
@@ -121,18 +123,42 @@ def native_single_page(stem, page):
                         break
                     countries += continuation
                 break
-        product = re.search(r"(?m)^([\u4e00-\u9fff]+)\s*[,，]\s*(原料药|注射剂|片剂|胶囊剂|颗粒剂|气雾剂|口服溶液剂)", page)
+        product = re.search(
+            r"(?m)^([\u4e00-\u9fffA-Za-z0-9()（）%]+)(?:\s*[,，]\s*(灭菌注射用水))?"
+            r"\s*[,，]\s*(化学原料药|原料药|注射剂|片剂|胶囊剂|颗粒剂|气雾剂|口服溶液剂|口服混悬剂)", page)
         dates = set()
+        iso_dates = []
         for index, line in enumerate(lines):
             expiry = parse_date(re.match(r"((?:19|20)\d{2})-(\d{1,2})-(\d{1,2})(?!\d)", line))
-            if expiry and matching_english_date(" ".join(lines[index:index + 2]), expiry):
-                dates.add(expiry)
-        if countries and product and len(dates) == 1:
+            if expiry:
+                iso_dates.append(expiry)
+                if matching_english_date(" ".join(lines[index:index + 2]), expiry):
+                    dates.add(expiry)
+        # Some templates print the issue and expiry dates in the same bilingual format.
+        # XML element order is not chronological. Require a matching issue year.
+        if len(iso_dates) == len(dates) == 2 and min(dates)[:4] == code[:4] and max(dates)[:4] > code[:4]:
+            dates = {max(dates)}
+        elif len(iso_dates) != 1:
+            dates.clear()
+        if countries and product and iso_dates:
             title = re.sub(r"^" + NUMBER + r"\s*", "", stem).strip()
+            if product[1] in title:
+                title = title[title.index(product[1]):]
+            if title.endswith("（" + countries + "）"):
+                title = title[:-(len(countries) + 2)]
             if not normalized(title).startswith(normalized(product[1])):
                 title = product[1]
-            if product[2] == "原料药" and "原料药" not in title:
+                size = re.search(r"(\d+(?:\.\d+)?\s*ml)\s*\[", page, re.I)
+                if size:
+                    title += size[1]
+            if product[2] and product[2] not in title:
+                water = re.search(r"注射用水[，,][^\n]*?[,，]\s*(\d+(?:\.\d+)?\s*ml)\b", page, re.I)
+                title += "+" + product[2] + (water[1] if water else "")
+            if "原料药" in product[3] and "原料药" not in title:
                 title += "（原料药）"
+            if len(dates) != 1:
+                return metadata("CPP", "原件", title, countries, normalized(number[0]), "", "date_pending",
+                                "有效期中英文未能唯一核实，暂缓自动过期归档。")
             return metadata("CPP", "原件", title, countries, normalized(number[0]), dates.pop(), "active")
         return None
 

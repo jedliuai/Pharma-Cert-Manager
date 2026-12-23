@@ -20,7 +20,7 @@ import fitz
 
 from conversion import convert_ofd
 from identity import candidates, compact, uncertainty
-from codex_review import proposed_documents
+from retry_review import ReviewBatch, RETRY_SCHEMA
 from recognition import (KINDS, VERSIONS, apply_ai_cpp, gmp_workshops, native_certificate_metadata,
                          normalized, ofd_pages, page_ranges, pdf_text_pages, recognize, text_pages,
                          validated_ai_ranges)
@@ -116,8 +116,10 @@ class Library:
         self.expired.mkdir(exist_ok=True)
         self.lock = RLock()
         self.seen = {}
+        self.reviews = ReviewBatch(self)
         with self.connect() as db:
             db.executescript(SCHEMA)
+            db.executescript(RETRY_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(certificates)")}
             for field in ("workshops", *SUPPLIER_FIELDS):
@@ -247,6 +249,11 @@ class Library:
 
     def scan(self, force=False):
         self.maintain()
+        self.reviews = ReviewBatch(self)
+        if self.ai_review and force:
+            with self.connect() as db:
+                db.execute("DELETE FROM review_backoff")
+                db.execute("UPDATE review_queue SET retry_after=0")
         ready, unreadable = [], []
         for path in self.inbox():
             try:
@@ -285,6 +292,8 @@ class Library:
             for row in db.execute("SELECT name FROM inbox").fetchall():
                 if row["name"] not in live:
                     db.execute("DELETE FROM inbox WHERE name=?", (row["name"],))
+        if self.ai_review:
+            self.reviews.retry_pending(fingerprint)
         self.maintain()
 
     def import_file(self, path, stamp, verified=None, recognized_pages=None):
@@ -335,9 +344,7 @@ class Library:
                 self.record(path.name, stamp, "processing", "Codex 正在核对证书和拆分页码")
                 # Keep the AI process in a separate directory without the source PDF or OFD.
                 try:
-                    with tempfile.TemporaryDirectory(prefix="cpp-ai-review-") as ai_directory:
-                        groups = proposed_documents(pages, ai_directory, structure_only=raw.suffix == ".ofd",
-                                                    source_name=path.name)
+                    groups = self.reviews.propose(pages, path.name)
                     ai_ranges = validated_ai_ranges(groups, pages)
                     if ai_ranges and len(ranges) == 1:
                         ranges, ambiguous = ai_ranges, False
@@ -345,7 +352,7 @@ class Library:
                         ambiguous = True
                     proposals = {(group["first_page"], group["last_page"]): group for group in groups}
                     logging.info("Codex 核对完成 %s，建议 %d 份，采用 %d 个页段", path.name, len(groups), len(ranges))
-                except (OSError, subprocess.SubprocessError, ValueError, KeyError, RuntimeError) as error:
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RuntimeError) as error:
                     # Never log subprocess input or stderr, which may include evidence.
                     ai_failure = str(error) if isinstance(error, RuntimeError) else (
                         "调用超时" if isinstance(error, subprocess.TimeoutExpired) else type(error).__name__)
@@ -394,6 +401,9 @@ class Library:
                         shutil.copyfile(raw, staged)
                         self.publish(staged, raw_target)
                         created.append(raw_target)
+                    if ai_failure:
+                        db.execute("INSERT OR IGNORE INTO review_queue(source) SELECT digest FROM sources WHERE digest=?",
+                                   (digest,))
                 self.remove_delivery(path, stamp, digest)
 
     def remove_delivery(self, path, stamp, digest):
@@ -590,6 +600,8 @@ class Library:
                 (date_string, date_string, SUPPLIER_KIND, date_string, SUPPLIER_KIND, date_string),
             ).fetchone()
             jobs = db.execute("SELECT name,state,message FROM inbox ORDER BY checked DESC").fetchall()
+            pending = db.execute("SELECT count(*) FROM review_queue").fetchone()[0]
+            cooldown = db.execute("SELECT retry_after FROM review_backoff").fetchone()
             items = [dict(row) for row in entries]
             if view == "review":
                 for item in items:
@@ -599,7 +611,8 @@ class Library:
                     ]
         totals = dict(counts)
         supplier_count = totals.pop("supplier")
-        return dict(items=items, counts=totals, supplier_count=supplier_count,
+        return dict(items=items, counts=totals, supplier_count=supplier_count, pending_reviews=pending,
+                    next_review=cooldown[0] if cooldown else 0,
                     jobs=[dict(row) for row in jobs])
 
     def get(self, identity):
@@ -617,7 +630,7 @@ class Library:
             raise FileNotFoundError("归档 PDF 不存在")
         return path
 
-    def update(self, identity, data):
+    def update(self, identity, data, *, maintain=True):
         with self.lock:
             row = self.get(identity)
             meta = {key: str(data.get(key, row[key])).strip()[:2000] for key in METADATA}
@@ -668,7 +681,8 @@ class Library:
                            (*(meta[key] for key in METADATA), search, name, identity))
             if name != current.name:
                 current.unlink()
-            self.maintain()
+            if maintain:
+                self.maintain()
 
     def drop_review(self, db, row):
         """Remove the review entry only. A shared scan belongs to its remaining children."""
@@ -682,6 +696,7 @@ class Library:
                     raise ValueError("待复核来源已变化，保留文件待核查")
                 files.append(raw)
             db.execute("DELETE FROM sources WHERE digest=?", (row["source"],))
+            db.execute("DELETE FROM review_queue WHERE source=?", (row["source"],))
         return files
 
     def confirm_duplicate(self, identity, keep):
